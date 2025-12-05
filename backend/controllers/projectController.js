@@ -19,6 +19,26 @@ export const createProject = async (req, res) => {
       });
     }
 
+    // Validate and normalize repo_link - must start with http:// or https://
+    const normalizedRepoLink = repo_link.trim();
+    if (!normalizedRepoLink.match(/^https?:\/\//i)) {
+      return res.status(400).json({
+        message: 'Repository link must start with http:// or https://'
+      });
+    }
+
+    // Normalize empty strings to null for optional fields
+    const normalizedDemoLink = demo_video_link && demo_video_link.trim() !== '' 
+      ? demo_video_link.trim() 
+      : null;
+    
+    // Validate demo_video_link format if provided
+    if (normalizedDemoLink && !normalizedDemoLink.match(/^https?:\/\//i)) {
+      return res.status(400).json({
+        message: 'Demo video link must start with http:// or https://'
+      });
+    }
+
     // Check if user is team lead or member
     const teamMemberCheck = await query(
       `SELECT tm.role, t.hackathon_id, t.created_by
@@ -82,8 +102,8 @@ export const createProject = async (req, res) => {
       ) VALUES ($1, $2, $3, $4, $5, $6, 'submitted')
       RETURNING *`,
       [
-        team_id, teamInfo.hackathon_id, title, description,
-        repo_link, demo_video_link
+        team_id, teamInfo.hackathon_id, title.trim(), description.trim(),
+        normalizedRepoLink, normalizedDemoLink
       ]
     );
 
@@ -92,11 +112,27 @@ export const createProject = async (req, res) => {
     // Add technology stack if provided
     if (tech_stack && tech_stack.length > 0) {
       for (const tech of tech_stack) {
-        await query(
-          `INSERT INTO project_tech_stack (project_id, technology, category)
-           VALUES ($1, $2, $3)`,
-          [project.id, tech.name, tech.category]
-        );
+        // Validate tech object has required fields
+        const techName = tech.name || tech.technology || tech;
+        const techCategory = tech.category || 'other';
+        
+        // Skip if tech name is empty or invalid
+        if (!techName || typeof techName !== 'string' || techName.trim() === '') {
+          console.warn('⚠️ Skipping invalid tech stack item:', tech);
+          continue;
+        }
+        
+        try {
+          await query(
+            `INSERT INTO project_tech_stack (project_id, technology, category)
+             VALUES ($1, $2, $3)`,
+            [project.id, techName.trim(), techCategory.trim()]
+          );
+        } catch (techError) {
+          // Log but don't fail the entire submission if tech stack insertion fails
+          console.error('⚠️ Failed to insert tech stack item:', techError);
+          console.error('⚠️ Tech item:', tech);
+        }
       }
     }
 
@@ -105,6 +141,108 @@ export const createProject = async (req, res) => {
       'SELECT technology, category FROM project_tech_stack WHERE project_id = $1',
       [project.id]
     );
+
+    // Automatically assign project to judges using round-robin distribution
+    try {
+      const JUDGES_PER_PROJECT = 2; // Number of judges to assign per project (round-robin)
+      
+      // Get all judges assigned to this hackathon
+      const hackathonJudgesResult = await query(
+        'SELECT judge_id FROM hackathon_judges WHERE hackathon_id = $1 ORDER BY judge_id',
+        [teamInfo.hackathon_id]
+      );
+
+      const judges = hackathonJudgesResult.rows.map(row => row.judge_id);
+
+      // If no judges assigned, skip assignment
+      if (judges.length === 0) {
+        console.warn(`⚠️ No judges assigned to hackathon ${teamInfo.hackathon_id}. Project will need manual assignment.`);
+      } else if (judges.length < JUDGES_PER_PROJECT) {
+        // If fewer judges than needed, assign to all available judges
+        console.warn(
+          `⚠️ Only ${judges.length} judge(s) available, but ${JUDGES_PER_PROJECT} needed per project. ` +
+          `Assigning to all available judges.`
+        );
+        
+        for (const judgeId of judges) {
+          try {
+            await query(
+              `INSERT INTO project_evaluations (project_id, judge_id, status) 
+               VALUES ($1, $2, 'assigned')`,
+              [project.id, judgeId]
+            );
+          } catch (assignError) {
+            console.error(`Failed to assign project to judge ${judgeId}:`, assignError);
+          }
+        }
+      } else {
+        // Round-robin distribution: Count existing projects to determine rotation position
+        const existingProjectsCount = await query(
+          'SELECT COUNT(*) as count FROM projects WHERE hackathon_id = $1 AND id != $2',
+          [teamInfo.hackathon_id, project.id]
+        );
+        
+        const projectIndex = parseInt(existingProjectsCount.rows[0].count);
+        
+        // Calculate which judges to assign using round-robin
+        // Start from projectIndex * JUDGES_PER_PROJECT and wrap around
+        const startIndex = (projectIndex * JUDGES_PER_PROJECT) % judges.length;
+        const assignedJudges = [];
+        
+        for (let i = 0; i < JUDGES_PER_PROJECT; i++) {
+          const judgeIndex = (startIndex + i) % judges.length;
+          const judgeId = judges[judgeIndex];
+          
+          try {
+            // Check if judge has ever declared a conflict for this project (prevent reassignment)
+            const conflictCheck = await query(
+              `SELECT id FROM project_evaluations 
+               WHERE project_id = $1 AND judge_id = $2
+               AND status = 'conflict'`,
+              [project.id, judgeId]
+            );
+
+            if (conflictCheck.rows.length > 0) {
+              console.log(`⚠️ Skipping judge ${judgeId}: Has conflict history for project ${project.id}`);
+              continue; // Skip this judge and try next one
+            }
+
+            // Check if already assigned (safety check)
+            const existingAssignment = await query(
+              `SELECT id FROM project_evaluations 
+               WHERE project_id = $1 AND judge_id = $2
+               AND (resolved_at IS NULL OR status != 'conflict')`,
+              [project.id, judgeId]
+            );
+
+            if (existingAssignment.rows.length === 0) {
+              // Create evaluation record
+              await query(
+                `INSERT INTO project_evaluations (project_id, judge_id, status) 
+                 VALUES ($1, $2, 'assigned')`,
+                [project.id, judgeId]
+              );
+              assignedJudges.push(judgeId);
+            }
+          } catch (assignError) {
+            console.error(`Failed to assign project to judge ${judgeId}:`, assignError);
+          }
+        }
+
+        if (assignedJudges.length > 0) {
+          console.log(
+            `✅ Round-robin assignment: Project ${project.id} assigned to ${assignedJudges.length} judge(s) ` +
+            `(judges: ${assignedJudges.join(', ')})`
+          );
+        }
+      }
+
+    } catch (autoAssignError) {
+      // Don't fail the project submission if auto-assignment fails
+      // Just log the error - project is still created successfully
+      console.error('⚠️ Failed to auto-assign project to judges:', autoAssignError);
+      console.error('⚠️ Project was still created successfully, but manual assignment may be needed.');
+    }
 
     res.status(201).json({
       message: 'Project submitted successfully',
@@ -115,14 +253,36 @@ export const createProject = async (req, res) => {
     });
 
   } catch (error) {
-    console.error('Create project error:', error);
+    console.error('❌ Create project error:', error);
+    console.error('❌ Error details:', {
+      message: error.message,
+      code: error.code,
+      detail: error.detail,
+      constraint: error.constraint,
+      stack: error.stack
+    });
+    
     if (error.code === '23505') { // Unique violation
       return res.status(400).json({
         message: 'This team already has a project submission'
       });
     }
+    
+    if (error.code === '23503') { // Foreign key violation
+      return res.status(400).json({
+        message: 'Invalid team or hackathon reference'
+      });
+    }
+    
+    if (error.code === '23502') { // Not null violation
+      return res.status(400).json({
+        message: 'Required field is missing: ' + (error.column || 'unknown')
+      });
+    }
+    
     res.status(500).json({
-      message: 'Internal server error submitting project'
+      message: 'Internal server error submitting project',
+      error: process.env.NODE_ENV === 'development' ? error.message : undefined
     });
   }
 };
@@ -359,6 +519,32 @@ export const updateProject = async (req, res) => {
       });
     }
 
+    // Validate repo_link if being updated
+    if (updates.repo_link !== undefined) {
+      const normalizedRepoLink = updates.repo_link.trim();
+      if (!normalizedRepoLink.match(/^https?:\/\//i)) {
+        return res.status(400).json({
+          message: 'Repository link must start with http:// or https://'
+        });
+      }
+      updates.repo_link = normalizedRepoLink;
+    }
+
+    // Validate and normalize demo_video_link if being updated
+    if (updates.demo_video_link !== undefined) {
+      if (updates.demo_video_link && updates.demo_video_link.trim() !== '') {
+        const normalizedDemoLink = updates.demo_video_link.trim();
+        if (!normalizedDemoLink.match(/^https?:\/\//i)) {
+          return res.status(400).json({
+            message: 'Demo video link must start with http:// or https://'
+          });
+        }
+        updates.demo_video_link = normalizedDemoLink;
+      } else {
+        updates.demo_video_link = null;
+      }
+    }
+
     // Build dynamic update query
     const allowedFields = [
       'title', 'description', 'repo_link', 'demo_video_link', 'status'
@@ -371,7 +557,12 @@ export const updateProject = async (req, res) => {
     allowedFields.forEach(field => {
       if (updates[field] !== undefined) {
         setClause.push(`${field} = $${paramCount}`);
-        values.push(updates[field]);
+        // Trim string fields
+        if (typeof updates[field] === 'string' && field !== 'status') {
+          values.push(updates[field].trim());
+        } else {
+          values.push(updates[field]);
+        }
         paramCount++;
       }
     });

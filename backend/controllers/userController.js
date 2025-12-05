@@ -1,5 +1,6 @@
 import { query } from '../config/database.js';
 import bcrypt from 'bcryptjs';
+import fetch from 'node-fetch';
 
 // Get user profile (public)
 export const getUserProfile = async (req, res) => {
@@ -42,18 +43,86 @@ export const getUserProfile = async (req, res) => {
 // Update user profile
 export const updateProfile = async (req, res) => {
   try {
-    const { bio, skills, profile_picture_url, profile_visibility } = req.body;
+    const {
+      username,
+      email,
+      bio,
+      skills,
+      profile_picture_url,
+      profile_visibility
+    } = req.body;
     const userId = req.user.id;
 
-    // Build dynamic update query
     const updates = {};
-    const allowedFields = ['bio', 'skills', 'profile_picture_url', 'profile_visibility'];
-    
-    allowedFields.forEach(field => {
-      if (req.body[field] !== undefined) {
-        updates[field] = req.body[field];
+
+    if (username !== undefined) {
+      const trimmedUsername = username.trim();
+      if (!trimmedUsername) {
+        return res.status(400).json({
+          message: 'Username cannot be empty'
+        });
       }
-    });
+
+      if (trimmedUsername !== req.user.username) {
+        const usernameCheck = await query(
+          'SELECT id FROM users WHERE LOWER(username) = LOWER($1) AND id <> $2',
+          [trimmedUsername, userId]
+        );
+
+        if (usernameCheck.rows.length > 0) {
+          return res.status(400).json({
+            message: 'Username is already taken'
+          });
+        }
+      }
+
+      updates.username = trimmedUsername;
+    }
+
+    if (email !== undefined) {
+      const trimmedEmail = email.trim().toLowerCase();
+      if (!trimmedEmail) {
+        return res.status(400).json({
+          message: 'Email cannot be empty'
+        });
+      }
+
+      if (trimmedEmail !== req.user.email?.toLowerCase()) {
+        const emailCheck = await query(
+          'SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND id <> $2',
+          [trimmedEmail, userId]
+        );
+
+        if (emailCheck.rows.length > 0) {
+          return res.status(400).json({
+            message: 'Email address is already in use'
+          });
+        }
+      }
+
+      updates.email = trimmedEmail;
+    }
+
+    if (bio !== undefined) {
+      updates.bio = bio;
+    }
+
+    if (skills !== undefined) {
+      updates.skills = Array.isArray(skills)
+        ? skills
+        : typeof skills === 'string'
+          ? skills.split(',').map(skill => skill.trim()).filter(Boolean)
+          : [];
+    }
+
+    if (profile_picture_url !== undefined) {
+      updates.profile_picture_url = profile_picture_url;
+    }
+
+    if (profile_visibility !== undefined) {
+      const visibility = profile_visibility === 'private' ? 'private' : 'public';
+      updates.profile_visibility = visibility;
+    }
 
     if (Object.keys(updates).length === 0) {
       return res.status(400).json({
@@ -238,5 +307,90 @@ export const getMyProfile = async (req, res) => {
     res.status(500).json({
       message: 'Internal server error fetching profile'
     });
+  }
+};
+
+// Upload profile picture
+export const uploadProfilePicture = async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({
+        message: 'No file uploaded'
+      });
+    }
+
+    const relativePath = `/uploads/profile_pics/${req.file.filename}`;
+
+    await query(
+      'UPDATE users SET profile_picture_url = $1, updated_at = NOW() WHERE id = $2',
+      [relativePath, req.user.id]
+    );
+
+    res.json({
+      message: 'Profile picture updated successfully',
+      profile_picture_url: relativePath
+    });
+
+  } catch (error) {
+    console.error('Upload profile picture error:', error);
+    res.status(500).json({
+      message: 'Internal server error uploading profile picture'
+    });
+  }
+};
+
+// Proxy external images (like Google profile pictures) to bypass CORS
+export const proxyImage = async (req, res) => {
+  try {
+    const { url } = req.query;
+
+    if (!url) {
+      return res.status(400).json({ message: 'URL parameter is required' });
+    }
+
+    // Validate URL to prevent SSRF attacks
+    const allowedDomains = [
+      'googleusercontent.com',
+      'google.com',
+      'github.com',
+      'githubusercontent.com'
+    ];
+
+    const urlObj = new URL(url);
+    const hostname = urlObj.hostname.toLowerCase();
+    
+    const isAllowed = allowedDomains.some(domain => hostname.includes(domain));
+    
+    if (!isAllowed) {
+      return res.status(403).json({ message: 'Domain not allowed' });
+    }
+
+    // Fetch the image
+    const response = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; HackathonPlatform/1.0)'
+      }
+    });
+
+    if (!response.ok) {
+      return res.status(response.status).json({ message: 'Failed to fetch image' });
+    }
+
+    const contentType = response.headers.get('content-type');
+    if (!contentType || !contentType.startsWith('image/')) {
+      return res.status(400).json({ message: 'URL does not point to an image' });
+    }
+
+    // Set appropriate headers
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400'); // Cache for 1 day
+    res.setHeader('Access-Control-Allow-Origin', '*');
+
+    // Stream the image
+    response.body.pipe(res);
+
+  } catch (error) {
+    console.error('Proxy image error:', error);
+    res.status(500).json({ message: 'Internal server error proxying image' });
   }
 };

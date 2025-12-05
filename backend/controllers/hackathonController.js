@@ -29,6 +29,11 @@ export const createHackathon = async (req, res) => {
       });
     }
 
+    // datetime-local sends "YYYY-MM-DDTHH:mm" (local time, no timezone)
+    // PostgreSQL TIMESTAMP columns store these as-is in the server's timezone
+    // For consistency, we'll use them as-is and let PostgreSQL handle the storage
+    // The comparison in registration will use PostgreSQL's NOW() to avoid timezone issues
+
     // Create hackathon
     const result = await query(
       `INSERT INTO hackathons (
@@ -82,6 +87,49 @@ export const getHackathons = async (req, res) => {
       [...queryParams, limit, offset]
     );
 
+    // Get approved sponsors for each hackathon
+    const hackathonIds = result.rows.map(h => h.id);
+    let sponsorsMap = {};
+    
+    if (hackathonIds.length > 0) {
+      const sponsorsResult = await query(
+        `SELECT 
+          hs.hackathon_id,
+          hs.sponsor_id,
+          sp.company_name,
+          sp.logo_url,
+          st.name as tier_name,
+          st.min_amount as tier_min_amount
+        FROM hackathon_sponsors hs
+        JOIN sponsor_company_profiles sp ON hs.sponsor_id = sp.sponsor_id
+        LEFT JOIN sponsorship_tiers st ON hs.tier_id = st.id
+        WHERE hs.hackathon_id = ANY($1::int[])
+        AND hs.status IN ('approved', 'active')
+        ORDER BY st.min_amount DESC NULLS LAST, hs.sponsored_at ASC`,
+        [hackathonIds]
+      );
+
+      // Group sponsors by hackathon_id
+      sponsorsResult.rows.forEach(sponsor => {
+        if (!sponsorsMap[sponsor.hackathon_id]) {
+          sponsorsMap[sponsor.hackathon_id] = [];
+        }
+        sponsorsMap[sponsor.hackathon_id].push({
+          sponsor_id: sponsor.sponsor_id,
+          company_name: sponsor.company_name,
+          logo_url: sponsor.logo_url,
+          tier_name: sponsor.tier_name,
+          tier_min_amount: sponsor.tier_min_amount
+        });
+      });
+    }
+
+    // Attach sponsors to each hackathon
+    const hackathonsWithSponsors = result.rows.map(hackathon => ({
+      ...hackathon,
+      sponsors: sponsorsMap[hackathon.id] || []
+    }));
+
     // Get total count for pagination
     const countResult = await query(
       `SELECT COUNT(*) FROM hackathons ${whereClause}`,
@@ -92,7 +140,7 @@ export const getHackathons = async (req, res) => {
     const totalPages = Math.ceil(total / limit);
 
     res.json({
-      hackathons: result.rows,
+      hackathons: hackathonsWithSponsors,
       pagination: {
         page: parseInt(page),
         limit: parseInt(limit),
@@ -128,8 +176,36 @@ export const getHackathonById = async (req, res) => {
       });
     }
 
+    // Get approved sponsors for this hackathon
+    const sponsorsResult = await query(
+      `SELECT 
+        hs.sponsor_id,
+        sp.company_name,
+        sp.logo_url,
+        st.name as tier_name,
+        st.min_amount as tier_min_amount
+      FROM hackathon_sponsors hs
+      JOIN sponsor_company_profiles sp ON hs.sponsor_id = sp.sponsor_id
+      LEFT JOIN sponsorship_tiers st ON hs.tier_id = st.id
+      WHERE hs.hackathon_id = $1
+      AND hs.status IN ('approved', 'active')
+      ORDER BY st.min_amount DESC NULLS LAST, hs.sponsored_at ASC`,
+      [id]
+    );
+
+    const hackathon = {
+      ...result.rows[0],
+      sponsors: sponsorsResult.rows.map(sponsor => ({
+        sponsor_id: sponsor.sponsor_id,
+        company_name: sponsor.company_name,
+        logo_url: sponsor.logo_url,
+        tier_name: sponsor.tier_name,
+        tier_min_amount: sponsor.tier_min_amount
+      }))
+    };
+
     res.json({
-      hackathon: result.rows[0]
+      hackathon
     });
 
   } catch (error) {
@@ -262,8 +338,51 @@ export const getMyHackathons = async (req, res) => {
       [req.user.id]
     );
 
+    // Get approved sponsors for each hackathon
+    const hackathonIds = result.rows.map(h => h.id);
+    let sponsorsMap = {};
+    
+    if (hackathonIds.length > 0) {
+      const sponsorsResult = await query(
+        `SELECT 
+          hs.hackathon_id,
+          hs.sponsor_id,
+          sp.company_name,
+          sp.logo_url,
+          st.name as tier_name,
+          st.min_amount as tier_min_amount
+        FROM hackathon_sponsors hs
+        JOIN sponsor_company_profiles sp ON hs.sponsor_id = sp.sponsor_id
+        LEFT JOIN sponsorship_tiers st ON hs.tier_id = st.id
+        WHERE hs.hackathon_id = ANY($1::int[])
+        AND hs.status IN ('approved', 'active')
+        ORDER BY st.min_amount DESC NULLS LAST, hs.sponsored_at ASC`,
+        [hackathonIds]
+      );
+
+      // Group sponsors by hackathon_id
+      sponsorsResult.rows.forEach(sponsor => {
+        if (!sponsorsMap[sponsor.hackathon_id]) {
+          sponsorsMap[sponsor.hackathon_id] = [];
+        }
+        sponsorsMap[sponsor.hackathon_id].push({
+          sponsor_id: sponsor.sponsor_id,
+          company_name: sponsor.company_name,
+          logo_url: sponsor.logo_url,
+          tier_name: sponsor.tier_name,
+          tier_min_amount: sponsor.tier_min_amount
+        });
+      });
+    }
+
+    // Attach sponsors to each hackathon
+    const hackathonsWithSponsors = result.rows.map(hackathon => ({
+      ...hackathon,
+      sponsors: sponsorsMap[hackathon.id] || []
+    }));
+
     res.json({
-      hackathons: result.rows
+      hackathons: hackathonsWithSponsors
     });
 
   } catch (error) {
@@ -314,14 +433,22 @@ export const registerForHackathon = async (req, res) => {
     }
 
     // Check if registration deadline exists and has passed
+    // Use PostgreSQL's NOW() for comparison to avoid timezone issues
     if (hackathon.registration_deadline) {
-      const now = new Date();
-      const registrationDeadline = new Date(hackathon.registration_deadline);
+      // Compare directly in the database to avoid timezone conversion issues
+      const deadlineCheck = await query(
+        'SELECT NOW() as current_time, $1::timestamp as deadline, (NOW() > $1::timestamp) as has_passed',
+        [hackathon.registration_deadline]
+      );
       
-      console.log('📅 Now:', now, 'Deadline:', registrationDeadline);
+      const { current_time, deadline, has_passed } = deadlineCheck.rows[0];
       
-      if (now > registrationDeadline) {
-        console.log('❌ Registration deadline passed');
+      console.log('📅 Database current time:', current_time);
+      console.log('📅 Registration deadline:', deadline);
+      console.log('📅 Has passed:', has_passed);
+      
+      if (has_passed) {
+        console.log('❌ Registration deadline has passed');
         return res.status(400).json({
           message: 'Registration deadline has passed'
         });

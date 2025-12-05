@@ -16,7 +16,7 @@ export const authenticateToken = async (req, res, next) => {
     
     // Get user from database to ensure they still exist
     const userResult = await query(
-      'SELECT id, email, username, role FROM users WHERE id = $1',
+      'SELECT id, email, username, role, profile_picture_url FROM users WHERE id = $1',
       [decoded.userId]
     );
 
